@@ -42314,322 +42314,6 @@ contains
 end module fpm_manifest
  
  
-!>>>>> app/fpm-prep.f90
-program fpm_prep
-use, intrinsic :: iso_fortran_env, only: error_unit, int64
-use, intrinsic :: iso_c_binding, only: c_char, c_int, c_long, c_null_char
-use M_CLI2, only: set_args, lget, sget, unnamed, remaining
-use fpm_error, only: error_t
-use fpm_filesystem, only: exists, list_files, is_dir, join_path
-use fpm_manifest, only: package_config_t, get_package_data
-use fpm_strings, only: string_t
-implicit none
-
-type(package_config_t)         :: package
-type(error_t), allocatable     :: error
-type(string_t), allocatable    :: processed_files(:)
-character(len=:), allocatable  :: passthrough_args, prep_opts, help_text(:), version_text(:)
-logical                        :: include_deps, dry_run, force_regen
-integer                        :: processed_count, stat
-
-help_text = [character(len=80) :: &
-   'NAME                                                                            ', &
-   '   fpm-prep(1f) - regenerate .f90/.F90 files from .ff/.FF sources for fpm       ', &
-   '                                                                                ', &
-   'SYNOPSIS                                                                        ', &
-   '   fpm prep [--deps] [--dry-run] [--force] [--prep-opts "opts"] [--cmd "args"]  ', &
-   '   fpm prep [--deps] [--dry-run] [--force] [--prep-opts "opts"] [--] [fpm args] ', &
-   '                                                                                ', &
-   'OPTIONS                                                                         ', &
-   '   --deps             Also scan dependency packages (default: false)            ', &
-   '   --dry-run          Preview which .f90/.F90 files would be regenerated        ', &
-   '   --force            Regenerate all .f90/.F90 files ignoring timestamps        ', &
-   '   --prep-opts STRING Extra flags passed directly to prep (e.g., "-DDEBUG")     ', &
-   '   --cmd STRING       Optional fpm subcommand/arguments to run afterward        ', &
-   '   --help             Display this help text and exit                           ', &
-   '   --version          Display version information and exit                      '  &
-   ]
-
-version_text = [character(len=80) :: &
-   'PRODUCT:        fpm-prep                                                        ', &
-   'VERSION:        0.1.0                                                           ', &
-   'DESCRIPTION:    Regenerate .f90/.F90 files from .ff/.FF sources using prep      '  &
-   ]
-
- ! Trailing "--" enables M_CLI2's `remaining` scalar string for everything after "--"
-call set_args('--deps F --dry-run F --force F --prep-opts " " --cmd " " --', help_text, version_text)
-include_deps = lget('deps')
-dry_run      = lget('dry-run')
-force_regen  = lget('force')
-prep_opts    = trim(sget('prep-opts'))
-
-if (.not. exists("fpm.toml")) then
-   write(error_unit, '(a)') "[fpm-prep] Error: fpm.toml not found in current directory."
-   stop 1
-end if
-
-allocate(processed_files(0))
-processed_count = 0
-
- ! Step 1: Parse root fpm.toml directly (avoids build_model compiler/git checks)
-call get_package_data(package, "fpm.toml", error, apply_defaults=.true.)
-if (allocated(error)) then
-   write(error_unit, '(a)') "[fpm-prep] Error reading fpm.toml: " // error%message
-   stop 1
-end if
-
-call preprocess_package_config(package, ".", dry_run, force_regen, prep_opts, processed_files, processed_count)
-
-! Step 2: Optionally scan unpacked dependencies under build/dependencies
-if (include_deps .and. is_dir("build/dependencies")) then
-   call preprocess_dependencies("build/dependencies", dry_run, force_regen, prep_opts, processed_files, processed_count)
-end if
-
-if (processed_count == 0) then
-   print '(a)', "[fpm-prep] All .f90/.F90 files are up to date."
-else if (dry_run) then
-   print '(a,i0,a)', "[fpm-prep] Dry run complete: ", processed_count, " .f90/.F90 file(s) would be regenerated."
-end if
-
- ! Step 3: Forward --cmd, positional `unnamed` args, and `remaining` (after --) to fpm
-passthrough_args = build_passthrough_command()
-if (len(passthrough_args) > 0) then
-   if (dry_run) then
-      print '(a)', "[fpm-prep] [dry-run] Would execute: fpm " // passthrough_args
-   else
-      print '(a)', "[fpm-prep] Executing: fpm " // passthrough_args
-      call execute_command_line("fpm " // passthrough_args, exitstat=stat)
-      if (stat /= 0) stop stat
-   end if
-end if
-
-contains
-
-subroutine preprocess_package_config(pkg, base_dir, is_dry_run, is_force, opts, seen, count)
-   type(package_config_t), intent(in)         :: pkg
-   character(len=*), intent(in)               :: base_dir, opts
-   logical, intent(in)                        :: is_dry_run, is_force
-   type(string_t), allocatable, intent(inout) :: seen(:)
-   integer, intent(inout)                     :: count
-   integer                                    :: k
-
-   if (allocated(pkg%library)) then
-      if (allocated(pkg%library%source_dir)) then
-         call scan_dir_for_ff(join_path(base_dir, pkg%library%source_dir), &
-            is_dry_run, is_force, opts, seen, count)
-      end if
-   end if
-
-   if (allocated(pkg%executable)) then
-      do k = 1, size(pkg%executable)
-         if (allocated(pkg%executable(k)%source_dir)) then
-            call scan_dir_for_ff(join_path(base_dir, pkg%executable(k)%source_dir), &
-               is_dry_run, is_force, opts, seen, count)
-         end if
-      end do
-   end if
-
-   if (allocated(pkg%test)) then
-      do k = 1, size(pkg%test)
-         if (allocated(pkg%test(k)%source_dir)) then
-            call scan_dir_for_ff(join_path(base_dir, pkg%test(k)%source_dir), &
-               is_dry_run, is_force, opts, seen, count)
-         end if
-      end do
-   end if
-
-   if (allocated(pkg%example)) then
-      do k = 1, size(pkg%example)
-         if (allocated(pkg%example(k)%source_dir)) then
-            call scan_dir_for_ff(join_path(base_dir, pkg%example(k)%source_dir), &
-               is_dry_run, is_force, opts, seen, count)
-         end if
-      end do
-   end if
-end subroutine preprocess_package_config
-
-subroutine preprocess_dependencies(deps_dir, is_dry_run, is_force, opts, seen, count)
-   character(len=*), intent(in)               :: deps_dir, opts
-   logical, intent(in)                        :: is_dry_run, is_force
-   type(string_t), allocatable, intent(inout) :: seen(:)
-   integer, intent(inout)                     :: count
-   type(string_t), allocatable                :: entries(:)
-   type(package_config_t)                     :: dep_pkg
-   type(error_t), allocatable                 :: dep_err
-   character(len=:), allocatable              :: dep_path, dep_toml
-   integer                                    :: k
-
-   call list_files(deps_dir, entries, recurse=.false.)
-   if (.not. allocated(entries)) return
-
-   do k = 1, size(entries)
-      dep_path = trim(entries(k)%s)
-      if (.not. is_dir(dep_path)) cycle
-
-      dep_toml = join_path(dep_path, "fpm.toml")
-      if (.not. exists(dep_toml)) cycle
-
-      if (allocated(dep_err)) deallocate(dep_err)
-      call get_package_data(dep_pkg, dep_toml, dep_err, apply_defaults=.true.)
-      if (allocated(dep_err)) cycle
-
-      call preprocess_package_config(dep_pkg, dep_path, is_dry_run, is_force, opts, seen, count)
-   end do
-end subroutine preprocess_dependencies
-
-subroutine scan_dir_for_ff(dir_path, is_dry_run, is_force, opts, seen, count)
-   character(len=*),  intent(in)              :: dir_path,  opts
-   logical, intent(in)                        :: is_dry_run, is_force
-   type(string_t), allocatable, intent(inout) :: seen(:)
-   integer, intent(inout)                     :: count
-   type(string_t), allocatable                :: files(:)
-   character(len=:), allocatable              :: ff_path, f90_path, ext
-   integer                                    :: k, n
-
-   if (.not. is_dir(dir_path)) return
-
-   call list_files(dir_path, files, recurse=.true.)
-   if (.not. allocated(files)) return
-
-   do k = 1, size(files)
-      ff_path = trim(files(k)%s)
-      n = len(ff_path)
-      if (n < 4) cycle
-
-      ext = ff_path(n-2:n)
-      if (ext == ".ff") then
-         f90_path = ff_path(1:n-3) // ".f90"
-         call run_prep_if_needed(ff_path, f90_path, is_dry_run, is_force, opts, seen, count)
-      else if (ext == ".FF") then
-         f90_path = ff_path(1:n-3) // ".F90"
-         call run_prep_if_needed(ff_path, f90_path, is_dry_run, is_force, opts, seen, count)
-      end if
-   end do
-end subroutine scan_dir_for_ff
-
-subroutine run_prep_if_needed(ff_file, f90_file, is_dry_run, is_force, opts, seen, count)
-   character(len=*), intent(in)               :: ff_file, f90_file, opts
-   logical, intent(in)                        :: is_dry_run, is_force
-   type(string_t), allocatable, intent(inout) :: seen(:)
-   integer, intent(inout)                     :: count
-   character(len=:), allocatable              :: cmd, norm_target
-   integer                                    :: stat
-
-   if (.not. exists(ff_file)) return
-
-   norm_target = normalize_path(f90_file)
-   if (already_seen(seen, norm_target)) return
-   call mark_seen(seen, norm_target)
-
-   if (is_force .or. .not. exists(f90_file) .or. is_newer(ff_file, f90_file)) then
-      if (len(opts) > 0) then
-         cmd = 'prep ' // opts // ' "' // ff_file // '" "' // f90_file // '"'
-      else
-         cmd = 'prep "' // ff_file // '" "' // f90_file // '"'
-      end if
-
-      if (is_dry_run) then
-         print '(a)', "[fpm-prep] [dry-run] Would regenerate " // f90_file // " via: " // cmd
-      else
-         print '(a)', "[fpm-prep] Regenerating " // f90_file // " via: " // cmd
-         call execute_command_line(cmd, exitstat=stat)
-         if (stat /= 0) then
-            write(error_unit, '(a)') "[fpm-prep] Error regenerating " // f90_file // " from " // ff_file
-            stop stat
-         end if
-      end if
-      count = count + 1
-   end if
-end subroutine run_prep_if_needed
-
-logical function is_newer(file1, file2)
-   character(len=*), intent(in) :: file1, file2
-   integer(c_long)              :: t1, t2
-   integer(c_int)               :: rc1, rc2
-   interface
-      integer(c_int) function c_get_mtime(fname, mtime) bind(C, name="c_get_mtime")
-         import :: c_char, c_int, c_long
-         character(kind=c_char), intent(in) :: fname(*)
-         integer(c_long), intent(out) :: mtime
-      end function c_get_mtime
-   end interface
-   rc1 = c_get_mtime(trim(file1) // c_null_char, t1)
-   rc2 = c_get_mtime(trim(file2) // c_null_char, t2)
-   if (rc1 /= 0 .or. rc2 /= 0) then
-      is_newer = .true.
-   else
-      is_newer = (t1 > t2)
-   end if
-end function is_newer
-
-pure function normalize_path(p) result(res)
-   character(len=*), intent(in)  :: p
-   character(len=:), allocatable :: res
-   integer                       :: idx
-   res = trim(p)
-   do idx = 1, len(res)
-      if (res(idx:idx) == '') res(idx:idx) = '/'
-   end do
-   if (len(res) >= 2) then
-      if (res(1:2) == './') res = res(3:)
-   end if
-end function normalize_path
-
-logical function already_seen(seen, path)
-   type(string_t), intent(in)   :: seen(:)
-   character(len=*), intent(in) :: path
-   integer                      :: idx
-   already_seen = .false.
-   do idx = 1, size(seen)
-      if (seen(idx)%s == path) then
-         already_seen = .true.
-         return
-      end if
-   end do
-end function already_seen
-
-subroutine mark_seen(seen, path)
-   type(string_t), allocatable, intent(inout) :: seen(:)
-   character(len=*), intent(in)               :: path
-   type(string_t), allocatable                :: tmp(:)
-   integer                                    :: n
-   n = size(seen)
-   allocate(tmp(n + 1))
-   if (n > 0) tmp(1:n) = seen(1:n)
-   tmp(n + 1)%s = path
-   call move_alloc(tmp, seen)
-end subroutine mark_seen
-
-function build_passthrough_command() result(cmd)
-   character(len=:), allocatable :: cmd, explicit_cmd
-   integer                       :: k
-   explicit_cmd = trim(sget('cmd'))
-   cmd = explicit_cmd
-   if (allocated(unnamed)) then
-      do k = 1, size(unnamed)
-         if (len_trim(unnamed(k)) > 0) then
-            if (len(cmd) == 0) then
-               cmd = trim(unnamed(k))
-            else
-               cmd = cmd // " " // trim(unnamed(k))
-            end if
-         end if
-      end do
-   end if
-   if (allocated(remaining)) then
-      if (len_trim(remaining) > 0) then
-         if (len(cmd) == 0) then
-            cmd = trim(remaining)
-         else
-            cmd = cmd // " " // trim(remaining)
-         end if
-      end if
-   end if
-end function build_passthrough_command
-
-end program fpm_prep
- 
- 
 !>>>>> build/dependencies/fpm/src/fpm/dependency.f90
 !> # Dependency management
 !>
@@ -53658,3 +53342,283 @@ contains
   end
 end
  
+!>>>>> app/fpm-prep.f90
+program fpm_prep
+use, intrinsic :: iso_fortran_env, only: error_unit, int64
+use, intrinsic :: iso_c_binding, only: c_char, c_int, c_long, c_null_char
+use M_CLI2, only: set_args, lget, sget, unnamed, remaining
+use fpm_error, only: error_t
+use fpm_filesystem, only: exists, list_files, is_dir, join_path
+use fpm_manifest, only: package_config_t, get_package_data
+use fpm_strings, only: string_t
+implicit none
+
+type(package_config_t)         :: package
+type(error_t), allocatable     :: error
+type(string_t), allocatable    :: processed_files(:)
+character(len=:), allocatable  :: passthrough_args, prep_opts, help_text(:), version_text(:)
+logical                        :: include_deps, dry_run, force_regen
+integer                        :: processed_count, stat
+
+help_text = [character(len=80) :: &
+   'NAME                                                                            ', &
+   '   fpm-prep(1f) - regenerate .f90/.F90 files from .ff/.FF sources for fpm       ', &
+   '                                                                                ', &
+   'SYNOPSIS                                                                        ', &
+   '   fpm prep [--dry-run] [--force] [--prep-opts "opts"] [--deps]                 ', &
+   '                                                                                ', &
+   'DESCRIPTION                                                                     ', &
+   '                                                                                ', &
+   ' Look for files in an fpm project ending in .ff or .FF and run them through     ', &
+   ' the prep(1) preprocessor and generate corresponding .f90 and .F90 files.       ', &
+   ' By default the output files are generated only if the .ff or .FF files are     ', &
+   ' modified since the last time the .f90 or .F90 files were modified.             ', &
+   '                                                                                ', &
+   'OPTIONS                                                                         ', &
+   '   --dry-run          Preview which .f90/.F90 files would be regenerated        ', &
+   '   --force            Regenerate all .f90/.F90 files ignoring timestamps        ', &
+   '   --prep-opts STRING Extra flags passed directly to prep (e.g., "-DDEBUG")     ', &
+   '   --deps             Also scan dependency packages (default: false)            ', &
+   '   --help             Display this help text and exit                           ', &
+   '   --version          Display version information and exit                      '  &
+   ]
+
+version_text = [character(len=80) :: &
+   'PRODUCT:        fpm-prep                                                        ', &
+   'VERSION:        0.1.0                                                           ', &
+   'DESCRIPTION:    Regenerate .f90/.F90 files from .ff/.FF sources using prep      '  &
+   ]
+
+call set_args('--deps F --dry-run:D F --force:F F --prep-opts:P:: " "' , help_text, version_text)
+include_deps = lget('deps')
+dry_run      = lget('dry-run')
+force_regen  = lget('force')
+prep_opts    = trim(sget('prep-opts'))
+
+if (.not. exists("fpm.toml")) then
+   write(error_unit, '(a)') "[fpm-prep] Error: fpm.toml not found in current directory."
+   stop 1
+end if
+
+allocate(processed_files(0))
+processed_count = 0
+
+ ! Step 1: Parse root fpm.toml directly (avoids build_model compiler/git checks)
+call get_package_data(package, "fpm.toml", error, apply_defaults=.true.)
+if (allocated(error)) then
+   write(error_unit, '(a)') "[fpm-prep] Error reading fpm.toml: " // error%message
+   stop 1
+end if
+
+call preprocess_package_config(package, ".", dry_run, force_regen, prep_opts, processed_files, processed_count)
+
+! Step 2: Optionally scan unpacked dependencies under build/dependencies
+if (include_deps .and. is_dir("build/dependencies")) then
+   call preprocess_dependencies("build/dependencies", dry_run, force_regen, prep_opts, processed_files, processed_count)
+end if
+
+if (processed_count == 0) then
+   print '(a)', "[fpm-prep] All .f90/.F90 files are up to date."
+else if (dry_run) then
+   print '(a,i0,a)', "[fpm-prep] Dry run complete: ", processed_count, " .f90/.F90 file(s) would be regenerated."
+end if
+
+contains
+
+subroutine preprocess_package_config(pkg, base_dir, is_dry_run, is_force, opts, seen, count)
+   type(package_config_t), intent(in)         :: pkg
+   character(len=*), intent(in)               :: base_dir, opts
+   logical, intent(in)                        :: is_dry_run, is_force
+   type(string_t), allocatable, intent(inout) :: seen(:)
+   integer, intent(inout)                     :: count
+   integer                                    :: k
+
+   if (allocated(pkg%library)) then
+      if (allocated(pkg%library%source_dir)) then
+         call scan_dir_for_ff(join_path(base_dir, pkg%library%source_dir), &
+            is_dry_run, is_force, opts, seen, count)
+      end if
+   end if
+
+   if (allocated(pkg%executable)) then
+      do k = 1, size(pkg%executable)
+         if (allocated(pkg%executable(k)%source_dir)) then
+            call scan_dir_for_ff(join_path(base_dir, pkg%executable(k)%source_dir), &
+               is_dry_run, is_force, opts, seen, count)
+         end if
+      end do
+   end if
+
+   if (allocated(pkg%test)) then
+      do k = 1, size(pkg%test)
+         if (allocated(pkg%test(k)%source_dir)) then
+            call scan_dir_for_ff(join_path(base_dir, pkg%test(k)%source_dir), &
+               is_dry_run, is_force, opts, seen, count)
+         end if
+      end do
+   end if
+
+   if (allocated(pkg%example)) then
+      do k = 1, size(pkg%example)
+         if (allocated(pkg%example(k)%source_dir)) then
+            call scan_dir_for_ff(join_path(base_dir, pkg%example(k)%source_dir), &
+               is_dry_run, is_force, opts, seen, count)
+         end if
+      end do
+   end if
+end subroutine preprocess_package_config
+
+subroutine preprocess_dependencies(deps_dir, is_dry_run, is_force, opts, seen, count)
+   character(len=*), intent(in)               :: deps_dir, opts
+   logical, intent(in)                        :: is_dry_run, is_force
+   type(string_t), allocatable, intent(inout) :: seen(:)
+   integer, intent(inout)                     :: count
+   type(string_t), allocatable                :: entries(:)
+   type(package_config_t)                     :: dep_pkg
+   type(error_t), allocatable                 :: dep_err
+   character(len=:), allocatable              :: dep_path, dep_toml
+   integer                                    :: k
+
+   call list_files(deps_dir, entries, recurse=.false.)
+   if (.not. allocated(entries)) return
+
+   do k = 1, size(entries)
+      dep_path = trim(entries(k)%s)
+      if (.not. is_dir(dep_path)) cycle
+
+      dep_toml = join_path(dep_path, "fpm.toml")
+      if (.not. exists(dep_toml)) cycle
+
+      if (allocated(dep_err)) deallocate(dep_err)
+      call get_package_data(dep_pkg, dep_toml, dep_err, apply_defaults=.true.)
+      if (allocated(dep_err)) cycle
+
+      call preprocess_package_config(dep_pkg, dep_path, is_dry_run, is_force, opts, seen, count)
+   end do
+end subroutine preprocess_dependencies
+
+subroutine scan_dir_for_ff(dir_path, is_dry_run, is_force, opts, seen, count)
+   character(len=*),  intent(in)              :: dir_path,  opts
+   logical, intent(in)                        :: is_dry_run, is_force
+   type(string_t), allocatable, intent(inout) :: seen(:)
+   integer, intent(inout)                     :: count
+   type(string_t), allocatable                :: files(:)
+   character(len=:), allocatable              :: ff_path, f90_path, ext
+   integer                                    :: k, n
+
+   if (.not. is_dir(dir_path)) return
+
+   call list_files(dir_path, files, recurse=.true.)
+   if (.not. allocated(files)) return
+
+   do k = 1, size(files)
+      ff_path = trim(files(k)%s)
+      n = len(ff_path)
+      if (n < 4) cycle
+
+      ext = ff_path(n-2:n)
+      if (ext == ".ff") then
+         f90_path = ff_path(1:n-3) // ".f90"
+         call run_prep_if_needed(ff_path, f90_path, is_dry_run, is_force, opts, seen, count)
+      else if (ext == ".FF") then
+         f90_path = ff_path(1:n-3) // ".F90"
+         call run_prep_if_needed(ff_path, f90_path, is_dry_run, is_force, opts, seen, count)
+      end if
+   end do
+end subroutine scan_dir_for_ff
+
+subroutine run_prep_if_needed(ff_file, f90_file, is_dry_run, is_force, opts, seen, count)
+   character(len=*), intent(in)               :: ff_file, f90_file, opts
+   logical, intent(in)                        :: is_dry_run, is_force
+   type(string_t), allocatable, intent(inout) :: seen(:)
+   integer, intent(inout)                     :: count
+   character(len=:), allocatable              :: cmd, norm_target
+   integer                                    :: stat
+
+   if (.not. exists(ff_file)) return
+
+   norm_target = normalize_path(f90_file)
+   if (already_seen(seen, norm_target)) return
+   call mark_seen(seen, norm_target)
+
+   if (is_force .or. .not. exists(f90_file) .or. is_newer(ff_file, f90_file)) then
+      if (len(opts) > 0) then
+         ! format as: prep OPTS  -i "FF_FILE" -o "F90_FILE" because -i and -o may be required if OPTS are present
+         cmd = 'prep ' // opts // ' -i "' // ff_file // '" -o "' // f90_file // '"'
+      else
+         cmd = 'prep "' // ff_file // '" "' // f90_file // '"'
+      end if
+
+      if (is_dry_run) then
+         print '(a)', "[fpm-prep] [dry-run] Would regenerate " // f90_file // " via: " // cmd
+      else
+         print '(a)', "[fpm-prep] Regenerating " // f90_file // " via: " // cmd
+         call execute_command_line(cmd, exitstat=stat)
+         if (stat /= 0) then
+            write(error_unit, '(a)') "[fpm-prep] Error regenerating " // f90_file // " from " // ff_file
+            stop stat
+         end if
+      end if
+      count = count + 1
+   end if
+end subroutine run_prep_if_needed
+
+logical function is_newer(file1, file2)
+   character(len=*), intent(in) :: file1, file2
+   integer(c_long)              :: t1, t2
+   integer(c_int)               :: rc1, rc2
+   interface
+      integer(c_int) function c_get_mtime(fname, mtime) bind(C, name="c_get_mtime")
+         import :: c_char, c_int, c_long
+         character(kind=c_char), intent(in) :: fname(*)
+         integer(c_long), intent(out) :: mtime
+      end function c_get_mtime
+   end interface
+   rc1 = c_get_mtime(trim(file1) // c_null_char, t1)
+   rc2 = c_get_mtime(trim(file2) // c_null_char, t2)
+   if (rc1 /= 0 .or. rc2 /= 0) then
+      is_newer = .true.
+   else
+      is_newer = (t1 > t2)
+   end if
+end function is_newer
+
+pure function normalize_path(p) result(res)
+   character(len=*), intent(in)  :: p
+   character(len=:), allocatable :: res
+   integer                       :: idx
+   res = trim(p)
+   do idx = 1, len(res)
+      if (res(idx:idx) == '') res(idx:idx) = '/'
+   end do
+   if (len(res) >= 2) then
+      if (res(1:2) == './') res = res(3:)
+   end if
+end function normalize_path
+
+logical function already_seen(seen, path)
+   type(string_t), intent(in)   :: seen(:)
+   character(len=*), intent(in) :: path
+   integer                      :: idx
+   already_seen = .false.
+   do idx = 1, size(seen)
+      if (seen(idx)%s == path) then
+         already_seen = .true.
+         return
+      end if
+   end do
+end function already_seen
+
+subroutine mark_seen(seen, path)
+   type(string_t), allocatable, intent(inout) :: seen(:)
+   character(len=*), intent(in)               :: path
+   type(string_t), allocatable                :: tmp(:)
+   integer                                    :: n
+   n = size(seen)
+   allocate(tmp(n + 1))
+   if (n > 0) tmp(1:n) = seen(1:n)
+   tmp(n + 1)%s = path
+   call move_alloc(tmp, seen)
+end subroutine mark_seen
+
+end program fpm_prep
